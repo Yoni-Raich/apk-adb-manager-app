@@ -90,5 +90,17 @@
     ],
     "category": "Sports",
     "icon": "default"
+  },
+  {
+    "id": "biss",
+    "name": "Biss",
+    "description": "A nutrition journal with ChatGPT meal estimates, protein, watch activity and AI coach connections. Needs an approved account.",
+    "githubRepo": "Yoni-Raich/biss-releases",
+    "packageNames": [
+      "dev.raich.nutrition.dev",
+      "dev.raich.nutrition"
+    ],
+    "category": "Health",
+    "icon": "restaurant"
   }
 ]

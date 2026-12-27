@@ -70,7 +70,9 @@ fun HomeScreen(
     val context = LocalContext.current
     val connection by viewModel.connectionState.collectAsStateWithLifecycle()
     val local by adbRepository.local.state.collectAsStateWithLifecycle()
-    val localReady = local == com.apkmanager.app.installer.LocalPackages.State.READY
+    val offline by adbRepository.offline.state.collectAsStateWithLifecycle()
+    val builtIn = offline == com.apkmanager.app.installer.OfflineSession.State.READY
+    val localReady = builtIn || local == com.apkmanager.app.installer.LocalPackages.State.READY
     val selfInfo by viewModel.selfUpdateInfo.collectAsStateWithLifecycle()
     val trackedApps by updaterViewModel.trackedApps.collectAsStateWithLifecycle()
     val storeItems by storeViewModel.filteredItems.collectAsStateWithLifecycle()
@@ -100,8 +102,9 @@ fun HomeScreen(
 
             item {
                 val (title, body, icon) = when {
+                    builtIn -> Triple("Ready without Wi-Fi", "Local installs and removals are on", Icons.Default.VerifiedUser)
                     localReady -> Triple("Shizuku is ready", "Install and remove apps without Wi-Fi", Icons.Default.VerifiedUser)
-                    connection.isConnected -> Triple("Wireless ADB is on", "Silent installs ready", Icons.Default.VerifiedUser)
+                    connection.isConnected -> Triple("Wireless ADB is on", "Tap to set up installs without Wi-Fi", Icons.Default.VerifiedUser)
                     connection.isLoading -> Triple("Connecting…", "Finding Wireless debugging on this phone", Icons.Default.WifiFind)
                     else -> Triple("Android installer", "Tap to set up silent installs", Icons.Default.PhonelinkErase)
                 }

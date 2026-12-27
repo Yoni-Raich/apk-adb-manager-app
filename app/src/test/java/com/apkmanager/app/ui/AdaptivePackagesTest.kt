@@ -76,8 +76,10 @@ class AdaptivePackagesTest {
     fun localSetupWithoutWifi() {
         ui.setContent { ApkManagerTheme { WirelessScreen(app.adbRepository, {}, {}) } }
         snapshot("local")
-        ui.onNodeWithText("Get Shizuku").assertIsDisplayed()
-        ui.onNodeWithText("Wireless ADB settings").performClick()
+        ui.onNodeWithText("Enable local installs").assertIsDisplayed()
+        ui.onNodeWithText("Shizuku backup").performClick()
+        ui.onNodeWithText("Get Shizuku").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithText("Wireless ADB settings").performScrollTo().performClick()
         ui.onNodeWithText("Pair this phone").assertExists()
     }
 }

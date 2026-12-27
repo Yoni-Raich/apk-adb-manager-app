@@ -52,7 +52,7 @@ class LocalPackages(private val context: Context) {
         }
     }
 
-    suspend fun install(uris: List<Uri>) = perform { service ->
+    suspend fun install(uris: List<Uri>, session: IPackageActions? = null) = perform(session) { service ->
         val parts = mutableListOf<ParcelFileDescriptor>()
         try {
             uris.forEach { uri ->
@@ -64,9 +64,18 @@ class LocalPackages(private val context: Context) {
         }
     }
 
-    suspend fun uninstall(name: String) = perform { it.uninstall(name, userId) }
+    suspend fun uninstall(name: String, session: IPackageActions? = null) = perform(session) { it.uninstall(name, userId) }
 
-    private suspend fun perform(action: (IPackageActions) -> String): InstallResult = withContext(Dispatchers.IO) {
+    private suspend fun perform(
+        session: IPackageActions?,
+        action: (IPackageActions) -> String
+    ): InstallResult = withContext(Dispatchers.IO) {
+        if (session != null) return@withContext try {
+            val error = action(session)
+            if (error.isEmpty()) InstallResult.Success() else InstallResult.Failure(error)
+        } catch (_: Exception) {
+            InstallResult.Failure("Local session ended. Check the app before trying again.")
+        }
         val ready = CompletableDeferred<IPackageActions>()
         val args = Shizuku.UserServiceArgs(ComponentName(context, LocalPackageService::class.java))
             .processNameSuffix("packages").daemon(false).version(1)

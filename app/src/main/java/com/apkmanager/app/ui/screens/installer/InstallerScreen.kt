@@ -68,7 +68,9 @@ fun InstallerScreen(
     val apks by viewModel.selectedApks.collectAsStateWithLifecycle()
     val progress by viewModel.installProgress.collectAsStateWithLifecycle()
     val local by adbRepository.local.state.collectAsStateWithLifecycle()
-    val localReady = local == com.apkmanager.app.installer.LocalPackages.State.READY
+    val offline by adbRepository.offline.state.collectAsStateWithLifecycle()
+    val builtIn = offline == com.apkmanager.app.installer.OfflineSession.State.READY
+    val localReady = builtIn || local == com.apkmanager.app.installer.LocalPackages.State.READY
     val connection by adbRepository.connectionState.collectAsStateWithLifecycle()
 
     fun select(uris: List<Uri>) {

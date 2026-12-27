@@ -3,6 +3,7 @@ package com.apkmanager.app.ui.screens.wireless
 import android.content.Intent
 import android.net.Uri
 import com.apkmanager.app.installer.LocalPackages
+import com.apkmanager.app.installer.OfflineSession.State as Offline
 import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -102,9 +103,19 @@ fun WirelessScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             val localState by adbRepository.local.state.collectAsStateWithLifecycle()
-            val preferLocal = localState == LocalPackages.State.READY || !status.wifi
-            if (preferLocal) LocalCard(adbRepository.local, localState)
+            val offline by adbRepository.offline.state.collectAsStateWithLifecycle()
+            val shizukuReady = localState == LocalPackages.State.READY
+            val preferLocal = shizukuReady || offline == Offline.READY || !status.wifi || connection.isConnected
             var expanded by remember { mutableStateOf(false) }
+            var showBackup by remember { mutableStateOf(false) }
+            OfflineCard(offline, paired, connection.isConnected, status.wifi, adbRepository::setOfflineEnabled) {
+                expanded = true
+            }
+            if (showBackup || offline == Offline.FAILED || (shizukuReady && offline != Offline.READY)) {
+                LocalCard(adbRepository.local, localState)
+            } else {
+                TextButton(onClick = { showBackup = true }) { Text("Shizuku backup") }
+            }
             if (preferLocal) {
                 TextButton(onClick = { expanded = !expanded }) {
                     Text(if (expanded) "Hide Wireless ADB" else "Wireless ADB settings")
@@ -118,8 +129,63 @@ fun WirelessScreen(
                     SetupContent(viewModel, connection, viewModel.currentStep(status, paired), paired, onNavigateToPairing)
                 }
             }
-            if (!preferLocal) LocalCard(adbRepository.local, localState)
         }
+    }
+}
+
+@Composable
+private fun OfflineCard(
+    state: Offline, paired: Boolean, connected: Boolean, wifi: Boolean,
+    enable: (Boolean) -> Unit, showSetup: () -> Unit
+) {
+    val context = LocalContext.current
+    val ready = state == Offline.READY
+    val failed = state == Offline.FAILED
+    val waiting = state == Offline.WAITING
+    val starting = state == Offline.STARTING
+    val title = when (state) {
+        Offline.READY -> "Ready without Wi-Fi"
+        Offline.FAILED -> "Local setup could not start"
+        Offline.STARTING -> "Starting local installs…"
+        Offline.WAITING -> "Waiting for Wireless ADB"
+        Offline.OFF -> "Install without Wi-Fi"
+    }
+    val body = when {
+        ready -> "You can disconnect Wi-Fi now. If Android closes APK Manager or you restart your phone, open it on Wi-Fi to reconnect."
+        failed -> "Reconnect on Wi-Fi and retry. If this phone blocks local setup, try Shizuku below."
+        starting -> "Stay on Wi-Fi until this card says ready."
+        waiting && !wifi -> "Connect to Wi-Fi briefly to start the local session."
+        waiting -> "Finish Wireless ADB setup below. Local installs will start automatically."
+        else -> "Use this phone’s ADB access to install and remove apps locally. Start automatically when APK Manager connects. No extra app needed."
+    }
+    StatusCard(Icons.Default.FlashOn, title, body, isError = false) {
+        if (!ready) {
+            StepLine(1, "Pair APK Manager on Wi-Fi", paired || connected)
+            StepLine(2, "Connect Wireless ADB", connected)
+            StepLine(3, "Start local installs", false)
+            if (starting) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (!waiting && !starting) {
+                Button(onClick = { enable(true); if (!connected) showSetup() }) {
+                    Text(if (failed) "Retry setup" else "Enable local installs")
+                }
+            } else if (!wifi) {
+                Button(onClick = { openSettings(context, Settings.ACTION_WIFI_SETTINGS) }) { Text("Wi-Fi settings") }
+            } else if (waiting && !connected) {
+                Text("Follow the connection steps below.", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        if (state != Offline.OFF) {
+            TextButton(onClick = { enable(false) }) { Text("Turn off local installs") }
+        }
+    }
+}
+
+@Composable
+private fun StepLine(number: Int, label: String, done: Boolean) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (done) Icon(Icons.Default.CheckCircle, "Done", Modifier.size(20.dp), tint = MaterialTheme.colorScheme.tertiary)
+        else Text("$number", Modifier.size(20.dp), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelLarge)
+        Text(label, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -127,18 +193,23 @@ fun WirelessScreen(
 private fun LocalCard(local: LocalPackages, state: LocalPackages.State) {
     val context = LocalContext.current
     val (text, action) = when (state) {
-        LocalPackages.State.READY -> "Ready for local installs and removals. Restart Shizuku after reboot." to "Manage access"
-        LocalPackages.State.MISSING -> "Optional. Install Shizuku, then start it with wireless or USB debugging." to "Get Shizuku"
-        LocalPackages.State.STOPPED -> "Start Shizuku once after each reboot. You can then leave Wi-Fi while it keeps running." to "Open Shizuku"
+        LocalPackages.State.READY -> "Also available while Shizuku is running. Manage or revoke access in Shizuku." to "Manage access"
+        LocalPackages.State.MISSING -> "Install Shizuku from its official site. Return here to see the next step." to "Get Shizuku"
+        LocalPackages.State.STOPPED -> "On Wi-Fi, open Shizuku and choose Wireless debugging. Tap Pairing and enter Android’s pairing code once in the notification. Tap Start, then come back. After reboot, just tap Start again." to "Open Shizuku"
         LocalPackages.State.NEEDS_PERMISSION -> "Allow APK Manager to install and remove apps through Shizuku." to "Allow access"
         LocalPackages.State.DENIED -> "Enable APK Manager under Authorized applications in Shizuku." to "Manage access"
         LocalPackages.State.UNSUPPORTED -> "Use Shizuku 12 or newer in ADB mode." to "Open Shizuku"
     }
     StatusCard(
         icon = Icons.Default.FlashOn,
-        title = "Without Wi-Fi · Shizuku",
+        title = if (state == LocalPackages.State.READY) "Shizuku is ready" else "Optional · Shizuku",
         body = text, isError = false
     ) {
+        if (state != LocalPackages.State.READY) {
+            StepLine(1, "Install Shizuku", state != LocalPackages.State.MISSING)
+            StepLine(2, "Start in ADB mode", state in listOf(LocalPackages.State.NEEDS_PERMISSION, LocalPackages.State.DENIED))
+            StepLine(3, "Allow APK Manager", false)
+        }
         OutlinedButton(onClick = {
             if (state == LocalPackages.State.NEEDS_PERMISSION) local.requestAccess()
             else {

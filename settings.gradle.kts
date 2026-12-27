@@ -22,6 +22,9 @@ dependencyResolutionManagement {
 
 rootProject.name = "APK Manager"
 include(":app")
-include(":gym")
-project(":gym").projectDir = file("research/jev-android-agent/android-gym")
+val gymDir = file("research/jev-android-agent/android-gym")
+if (gymDir.isDirectory) {
+    include(":gym")
+    project(":gym").projectDir = gymDir
+}
 

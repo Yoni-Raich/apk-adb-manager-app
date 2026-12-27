@@ -10,6 +10,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Data class representing package information retrieved in batch mode.
@@ -79,8 +81,9 @@ class AdbClient(private val context: Context) {
         connectionMutex.withLock {
             val adb = client ?: return@withLock false
             try {
-                val res = adb.shell("echo 1")
-                if (res.exitCode == 0 && res.output.trim() == "1") {
+                // The peer can disappear while Kadb is blocked on its message queue.
+                val res = withTimeoutOrNull(3000) { runInterruptible { adb.shell("echo 1") } }
+                if (res?.exitCode == 0 && res.output.trim() == "1") {
                     true
                 } else {
                     disconnectInternal()
@@ -149,7 +152,7 @@ class AdbClient(private val context: Context) {
 
     suspend fun executeShell(command: String): ShellResult = withContext(Dispatchers.IO) {
         val adb = client ?: throw AdbException("Not connected")
-        val response = adb.shell(command)
+        val response = runInterruptible { adb.shell(command) }
         ShellResult(
             output = response.allOutput.trim(),
             exitCode = response.exitCode

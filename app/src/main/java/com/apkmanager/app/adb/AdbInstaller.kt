@@ -37,7 +37,7 @@ class AdbInstaller(
         }
 
         return try {
-            client.install(targetFile, "-r", "-t")
+            client.install(targetFile, "-r")
             InstallResult.Success()
         } catch (e: Exception) {
             Log.e(TAG, "Installation failed", e)
@@ -53,10 +53,11 @@ class AdbInstaller(
         val tempFiles = mutableListOf<File>()
 
         return try {
-            apkUris.forEachIndexed { index, uri ->
-                tempFiles += copyToTemp(uri, "split_$index.apk")
+            val files = apkUris.mapIndexed { index, uri ->
+                if (uri.scheme == "file") File(requireNotNull(uri.path))
+                else copyToTemp(uri, "split_$index.apk").also { tempFiles += it }
             }
-            client.installMultiple(tempFiles, "-r", "-t")
+            client.installMultiple(files, "-r")
             InstallResult.Success()
         } catch (e: Exception) {
             Log.e(TAG, "Split APK installation failed", e)

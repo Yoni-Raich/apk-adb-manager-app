@@ -67,12 +67,11 @@ fun InstallerScreen(
     val context = LocalContext.current
     val apks by viewModel.selectedApks.collectAsStateWithLifecycle()
     val progress by viewModel.installProgress.collectAsStateWithLifecycle()
+    val local by adbRepository.local.state.collectAsStateWithLifecycle()
+    val localReady = local == com.apkmanager.app.installer.LocalPackages.State.READY
     val connection by adbRepository.connectionState.collectAsStateWithLifecycle()
 
     fun select(uris: List<Uri>) {
-        uris.forEach { uri ->
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        }
         viewModel.onApksSelected(context, uris)
     }
 
@@ -107,19 +106,26 @@ fun InstallerScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            if (progress == InstallProgress.Preparing) {
+                CircularProgressIndicator()
+                Text("Reading APK files…")
+                return@Column
+            }
             if (apks.isEmpty()) {
+                (progress as? InstallProgress.Failure)?.let { Text(it.message, color = MaterialTheme.colorScheme.error) }
                 PickFilesCard(onPick = { picker.launch(APK_MIME_TYPES) })
                 return@Column
             }
 
             when (val state = progress) {
-                is InstallProgress.Installing -> ProgressHeader(apks, state.message, viaAdb = connection.isConnected)
+                is InstallProgress.Installing -> ProgressHeader(apks, state.message, viaAdb = connection.isConnected || localReady)
                 is InstallProgress.Success -> ResultHeader(apks, success = true, message = state.message)
                 is InstallProgress.Failure -> ResultHeader(apks, success = false, message = state.message)
+                InstallProgress.Preparing -> Unit
                 InstallProgress.Idle -> PackageHeader(apks)
             }
 
-            if (!connection.isConnected && progress !is InstallProgress.Success) {
+            if (!localReady && !connection.isConnected && progress !is InstallProgress.Success) {
                 NoAdbCard(onConnect = onOpenWireless)
             }
 
@@ -182,6 +188,9 @@ private fun PackageHeader(apks: List<ApkFileInfo>) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         AppIcon(size = 72.dp, uri = apks.first().uri)
         Column(Modifier.weight(1f)) {
+            apks.firstOrNull { it.packageName.isNotBlank() }?.let {
+                Text(it.packageName, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            }
             Text(apks.first().fileName, style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(summary(apks), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -207,7 +216,7 @@ private fun ProgressHeader(apks: List<ApkFileInfo>, message: String, viaAdb: Boo
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
             Text(
-                if (viaAdb) "Silent install over ADB — no system prompt" else "Confirm in Android's installer",
+                if (viaAdb) "Installing without a system prompt" else "Confirm in Android's installer",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

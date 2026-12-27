@@ -1,6 +1,8 @@
 package com.apkmanager.app.ui.screens.wireless
 
 import android.content.Intent
+import android.net.Uri
+import com.apkmanager.app.installer.LocalPackages
 import android.provider.Settings
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -74,13 +77,14 @@ fun WirelessScreen(
 
     LifecycleResumeEffect(Unit) {
         viewModel.refresh()
+        adbRepository.local.refresh()
         onPauseOrDispose { }
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Wireless ADB") },
+                title = { Text("Install methods") },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
@@ -97,12 +101,54 @@ fun WirelessScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            if (connection.isConnected) {
-                ConnectedContent(viewModel, connection)
-            } else {
-                SetupContent(viewModel, connection, viewModel.currentStep(status, paired), paired, onNavigateToPairing)
+            val localState by adbRepository.local.state.collectAsStateWithLifecycle()
+            val preferLocal = localState == LocalPackages.State.READY || !status.wifi
+            if (preferLocal) LocalCard(adbRepository.local, localState)
+            var expanded by remember { mutableStateOf(false) }
+            if (preferLocal) {
+                TextButton(onClick = { expanded = !expanded }) {
+                    Text(if (expanded) "Hide Wireless ADB" else "Wireless ADB settings")
+                }
             }
+            if (!preferLocal || expanded) {
+                Text("Wireless ADB", style = MaterialTheme.typography.titleLarge)
+                if (connection.isConnected) {
+                    ConnectedContent(viewModel, connection)
+                } else {
+                    SetupContent(viewModel, connection, viewModel.currentStep(status, paired), paired, onNavigateToPairing)
+                }
+            }
+            if (!preferLocal) LocalCard(adbRepository.local, localState)
         }
+    }
+}
+
+@Composable
+private fun LocalCard(local: LocalPackages, state: LocalPackages.State) {
+    val context = LocalContext.current
+    val (text, action) = when (state) {
+        LocalPackages.State.READY -> "Ready for local installs and removals. Restart Shizuku after reboot." to "Manage access"
+        LocalPackages.State.MISSING -> "Optional. Install Shizuku, then start it with wireless or USB debugging." to "Get Shizuku"
+        LocalPackages.State.STOPPED -> "Start Shizuku once after each reboot. You can then leave Wi-Fi while it keeps running." to "Open Shizuku"
+        LocalPackages.State.NEEDS_PERMISSION -> "Allow APK Manager to install and remove apps through Shizuku." to "Allow access"
+        LocalPackages.State.DENIED -> "Enable APK Manager under Authorized applications in Shizuku." to "Manage access"
+        LocalPackages.State.UNSUPPORTED -> "Use Shizuku 12 or newer in ADB mode." to "Open Shizuku"
+    }
+    StatusCard(
+        icon = Icons.Default.FlashOn,
+        title = "Without Wi-Fi · Shizuku",
+        body = text, isError = false
+    ) {
+        OutlinedButton(onClick = {
+            if (state == LocalPackages.State.NEEDS_PERMISSION) local.requestAccess()
+            else {
+                val launch = context.packageManager.getLaunchIntentForPackage(LocalPackages.MANAGER)
+                    ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/"))
+                runCatching { context.startActivity(launch) }.onFailure {
+                    android.widget.Toast.makeText(context, "Cannot open Shizuku", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }) { Text(action) }
     }
 }
 
@@ -120,70 +166,87 @@ private fun SetupContent(
     var showManual by remember { mutableStateOf(false) }
     val doneCount = listOf(status.developerOptions, status.wifi, status.wirelessDebugging, paired).count { it }
 
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            when {
-                connection.isLoading -> "Connecting…"
-                step == Step.CONNECT -> "Almost there"
-                4 - doneCount == 1 -> "One step left"
-                else -> "${4 - doneCount} steps left"
-            },
-            style = MaterialTheme.typography.headlineMedium
-        )
-        Text(
-            "APK Manager connects the moment Wireless debugging is on — no port to type.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(6.dp))
-        LinearProgressIndicator(
-            progress = { doneCount / 4f },
-            modifier = Modifier.fillMaxWidth().height(6.dp),
-            color = MaterialTheme.colorScheme.tertiary,
-            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-            drawStopIndicator = {}
-        )
-    }
+    if (!paired) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                when {
+                    connection.isLoading -> "Connecting…"
+                    step == Step.CONNECT -> "Almost there"
+                    4 - doneCount == 1 -> "One step left"
+                    else -> "${4 - doneCount} steps left"
+                },
+                style = MaterialTheme.typography.headlineMedium
+            )
+            Text(
+                "Pair once to install apps silently over Wireless debugging.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            LinearProgressIndicator(
+                progress = { doneCount / 4f },
+                modifier = Modifier.fillMaxWidth().height(6.dp),
+                color = MaterialTheme.colorScheme.tertiary,
+                trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                drawStopIndicator = {}
+            )
+        }
 
-    Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
-        Column(Modifier.padding(vertical = 8.dp)) {
-            ChecklistItem(
-                number = 1, title = "Developer options", done = status.developerOptions, active = step == Step.DEVELOPER_OPTIONS,
-                doneText = "On",
-                todoText = "Settings › About phone › tap Build number 7 times",
-                actionLabel = "Open About phone",
-                onAction = { openSettings(context, Settings.ACTION_DEVICE_INFO_SETTINGS) }
-            )
-            ChecklistItem(
-                number = 2, title = "Wi-Fi", done = status.wifi, active = step == Step.WIFI,
-                doneText = "Connected",
-                todoText = "Wireless debugging only works on Wi-Fi",
-                actionLabel = "Wi-Fi settings",
-                onAction = { openSettings(context, Settings.ACTION_WIFI_SETTINGS) }
-            )
-            ChecklistItem(
-                number = 3, title = "Wireless debugging", done = status.wirelessDebugging, active = step == Step.WIRELESS_DEBUGGING,
-                doneText = "On",
-                todoText = if (status.canSelfEnable) "Off — APK Manager can turn it on for you" else "Off — Android turns it off after Wi-Fi changes",
-                actionLabel = "Turn on",
-                onAction = {
-                    if (!viewModel.enableWirelessDebugging(context)) {
-                        WirelessDebuggingNavigator.openWirelessDebugging(context)
+        Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+            Column(Modifier.padding(vertical = 8.dp)) {
+                ChecklistItem(
+                    number = 1, title = "Developer options", done = status.developerOptions, active = step == Step.DEVELOPER_OPTIONS,
+                    doneText = "On",
+                    todoText = "Settings › About phone › tap Build number 7 times",
+                    actionLabel = "Open About phone",
+                    onAction = { openSettings(context, Settings.ACTION_DEVICE_INFO_SETTINGS) }
+                )
+                ChecklistItem(
+                    number = 2, title = "Wi-Fi", done = status.wifi, active = step == Step.WIFI,
+                    doneText = "Connected",
+                    todoText = "Wireless debugging only works on Wi-Fi",
+                    actionLabel = "Wi-Fi settings",
+                    onAction = { openSettings(context, Settings.ACTION_WIFI_SETTINGS) }
+                )
+                ChecklistItem(
+                    number = 3, title = "Wireless debugging", done = status.wirelessDebugging, active = step == Step.WIRELESS_DEBUGGING,
+                    doneText = "On",
+                    todoText = if (status.canSelfEnable) "Off — APK Manager can turn it on for you" else "Off — Android turns it off after Wi-Fi changes",
+                    actionLabel = "Turn on",
+                    onAction = {
+                        if (!viewModel.enableWirelessDebugging(context)) {
+                            WirelessDebuggingNavigator.openWirelessDebugging(context)
+                        }
                     }
-                }
-            )
-            ChecklistItem(
-                number = 4, title = "Pair this phone", done = paired, active = step == Step.PAIR,
-                doneText = "APK Manager is trusted",
-                todoText = "One time only — enter the 6-digit code",
-                actionLabel = "Pair",
-                onAction = onNavigateToPairing
-            )
+                )
+                ChecklistItem(
+                    number = 4, title = "Pair this phone", done = paired, active = step == Step.PAIR,
+                    doneText = "Pairing saved on this phone",
+                    todoText = "Enter the 6-digit code from Android",
+                    actionLabel = "Pair",
+                    onAction = onNavigateToPairing
+                )
+            }
+        }
+
+    } else if (step != Step.CONNECT) {
+        val (message, label, setting) = when (step) {
+            Step.WIFI -> Triple("Connect to a trusted Wi-Fi network.", "Wi-Fi settings", Settings.ACTION_WIFI_SETTINGS)
+            Step.DEVELOPER_OPTIONS -> Triple("Turn on Developer options.", "About phone", Settings.ACTION_DEVICE_INFO_SETTINGS)
+            else -> Triple("Enable Wireless debugging on this network.", "Wireless debugging", Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+        }
+        StatusCard(Icons.Default.VerifiedUser, "Pairing saved", message, false) {
+            Button(onClick = {
+                if (step == Step.WIRELESS_DEBUGGING) {
+                    if (!viewModel.enableWirelessDebugging(context)) WirelessDebuggingNavigator.openWirelessDebugging(context)
+                } else openSettings(context, setting)
+            }) { Text(label) }
         }
     }
 
     if (step == Step.CONNECT) {
-        val error = (connection as? ConnectionState.Error)?.message
+        val failure = connection as? ConnectionState.Error
+        val error = failure?.message
         StatusCard(
             icon = if (error != null) Icons.Default.ErrorOutline else Icons.Default.FlashOn,
             title = when {
@@ -197,10 +260,10 @@ private fun SetupContent(
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = viewModel::retry, enabled = !connection.isLoading) { Text("Connect") }
-                if (error != null) TextButton(onClick = onNavigateToPairing) { Text("Pair again") }
+                if (failure?.keyRejected == true) TextButton(onClick = onNavigateToPairing) { Text("Pair again") }
             }
         }
-    } else {
+    } else if (!paired) {
         StatusCard(
             icon = Icons.Default.FlashOn,
             title = "Skip this next time",
@@ -215,10 +278,18 @@ private fun SetupContent(
             Spacer(Modifier.size(6.dp))
             Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
         }
-        TextButton(onClick = { showManual = !showManual }) { Text("Enter port") }
+        TextButton(onClick = { showManual = !showManual }) { Text("Advanced") }
     }
 
+    if (paired) PairingLifetime(status.authorizationTimeoutMs)
+
     if (showManual) {
+        if (!connection.isLoading) ForgetButton(viewModel, Modifier.fillMaxWidth())
+        if (paired && (connection as? ConnectionState.Error)?.keyRejected != true) {
+            TextButton(onClick = onNavigateToPairing, enabled = !connection.isLoading) {
+                Text("Pair again if removed in Android settings")
+            }
+        }
         var port by remember { mutableStateOf(discoveredPort?.toString().orEmpty()) }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedTextField(
@@ -357,7 +428,7 @@ private fun ConnectedContent(viewModel: WirelessViewModel, connection: Connectio
 
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         InfoTile("Port", port?.toString() ?: "—", Modifier.weight(1f))
-        InfoTile("Found by", "mDNS", Modifier.weight(1f))
+        InfoTile("Pairing", "Saved", Modifier.weight(1f))
         InfoTile("Security", "TLS", Modifier.weight(1f))
     }
 
@@ -380,10 +451,52 @@ private fun ConnectedContent(viewModel: WirelessViewModel, connection: Connectio
         }
     }
 
+    PairingLifetime(status.authorizationTimeoutMs)
+
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = viewModel::disconnect, modifier = Modifier.weight(1f).height(48.dp)) { Text("Disconnect") }
-        TextButton(onClick = viewModel::forgetPairing, modifier = Modifier.weight(1f).height(48.dp)) {
-            Text("Forget pairing", color = scheme.error)
+        ForgetButton(viewModel, Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun ForgetButton(viewModel: WirelessViewModel, modifier: Modifier) {
+    var confirmForget by remember { mutableStateOf(false) }
+    TextButton(onClick = { confirmForget = true }, modifier = modifier) {
+        Text("Forget pairing", color = MaterialTheme.colorScheme.error)
+    }
+    if (confirmForget) {
+        AlertDialog(
+            onDismissRequest = { confirmForget = false },
+            title = { Text("Forget pairing?") },
+            text = { Text("This deletes the local ADB key. You will need another code. To revoke access, also remove APK Manager in Wireless debugging.") },
+            confirmButton = {
+                TextButton(onClick = { confirmForget = false; viewModel.forgetPairing() }) { Text("Forget") }
+            },
+            dismissButton = { TextButton(onClick = { confirmForget = false }) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
+private fun PairingLifetime(timeoutMs: Long?) {
+    val context = LocalContext.current
+    val disabled = timeoutMs == 0L
+    StatusCard(
+        icon = Icons.Default.VerifiedUser,
+        title = if (disabled) "ADB authorization timeout is off" else "ADB authorization timeout",
+        body = when {
+            disabled -> "Android keeps trusted keys until you revoke them. Clearing app data also removes this app’s key."
+            timeoutMs == 604_800_000L -> "Android may forget keys after 7 days without a connection. Check Disable adb authorization timeout in Developer options."
+            else -> "Android may forget inactive keys. Check Disable adb authorization timeout in Developer options."
+        },
+        isError = false
+    ) {
+        if (!disabled) {
+            Text("This setting affects all trusted computers.", style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = { WirelessDebuggingNavigator.openDeveloperSettings(context) }) {
+                Text("Developer options")
+            }
         }
     }
 }

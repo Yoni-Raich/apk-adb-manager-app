@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.update
 
 /**
  * ViewModel for managing the open-source app Store catalog.
@@ -54,15 +55,23 @@ class StoreViewModel(
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     init {
-        loadCatalog()
+        // Home uses local cards only. Fetch the remote catalog when the Store opens.
+        viewModelScope.launch {
+            val cards = storeRepository.preview()
+            _rawItems.update { it.ifEmpty { cards } }
+        }
     }
 
+    private var loaded = false
+
     fun loadCatalog(forceRefresh: Boolean = false) {
+        if (_isRefreshing.value || (loaded && !forceRefresh)) return
         viewModelScope.launch {
             _isRefreshing.value = true
             try {
                 val items = storeRepository.getStoreItems(forceRefresh)
                 _rawItems.value = items
+                loaded = items.isNotEmpty()
             } catch (e: Exception) {
                 // Keep existing items on failure
             } finally {
@@ -102,12 +111,7 @@ class StoreViewModel(
     }
 
     private fun updateItemInList(updated: StoreAppItem) {
-        val current = _rawItems.value.toMutableList()
-        val index = current.indexOfFirst { it.app.id == updated.app.id }
-        if (index != -1) {
-            current[index] = updated
-            _rawItems.value = current
-        }
+        _rawItems.update { items -> items.map { if (it.app.id == updated.app.id) updated else it } }
     }
 
     class Factory(

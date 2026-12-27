@@ -1,8 +1,7 @@
 package com.apkmanager.app.repository
 
-import com.apkmanager.app.installer.SystemInstaller
+import com.apkmanager.app.installer.DownloadPolicy
 import android.content.Context
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.util.Log
 import androidx.core.content.pm.PackageInfoCompat
@@ -103,19 +102,15 @@ class SelfUpdateRepository(
         )
     }
 
-    /**
-     * Downloads and installs the update of APK Manager via ADB, restarting the app afterwards.
-     * Uses detached background execution so Android OS package replacement (which SIGKILLs this process)
-     * allows ADB to complete installation and relaunch the app cleanly.
-     */
+    /** Android replaces this process after installation commits. */
     suspend fun installSelfUpdate(
         asset: GitHubAsset,
         onProgress: (UpdateStatus) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
         val cacheDir = File(context.cacheDir, "self_update").apply { mkdirs() }
-        val apkFile = File(cacheDir, "apk_manager_update.apk")
-
+        var temporary: File? = null
         try {
+            val apkFile = File.createTempFile("download-", ".apk", cacheDir).also { temporary = it }
             onProgress(UpdateStatus.Downloading(0f, 0L, asset.size))
 
             val downloadResult = gitHubClient.downloadAsset(asset, apkFile) { progress, downloaded, total ->
@@ -128,88 +123,25 @@ class SelfUpdateRepository(
                 return@withContext false
             }
 
-            onProgress(UpdateStatus.Installing("Verifying cryptographic signature..."))
-
-            // Verify signature before attempting install
-            if (!verifySignatures(apkFile)) {
-                onProgress(UpdateStatus.Error("Signature mismatch: The downloaded APK does not match current app signing key."))
-                return@withContext false
-            }
-
-            if (!adbRepository.verifyOrReconnect()) {
-                onProgress(UpdateStatus.Installing("Confirm in Android's installer..."))
-                val result = SystemInstaller.install(context, listOf(android.net.Uri.fromFile(apkFile)))
-                return@withContext when (result) {
-                    is AdbInstaller.InstallResult.Success -> {
-                        onProgress(UpdateStatus.Success("Updated"))
-                        true
-                    }
-                    is AdbInstaller.InstallResult.Failure -> {
-                        onProgress(UpdateStatus.Error(result.error))
-                        false
-                    }
+            onProgress(UpdateStatus.Installing("Verifying update…"))
+            DownloadPolicy.check(context, apkFile, listOf(context.packageName), true)
+            onProgress(UpdateStatus.Installing("Installing update…"))
+            when (val result = adbRepository.install(listOf(Uri.fromFile(apkFile)))) {
+                is AdbInstaller.InstallResult.Success -> {
+                    onProgress(UpdateStatus.Success("Updated"))
+                    true
+                }
+                is AdbInstaller.InstallResult.Failure -> {
+                    onProgress(UpdateStatus.Error(result.error))
+                    false
                 }
             }
-
-            onProgress(UpdateStatus.Installing("Staging update to device via ADB..."))
-
-            val remoteTmpApk = "/data/local/tmp/apk_manager_update.apk"
-            adbRepository.pushFile(apkFile, remoteTmpApk)
-
-            // Delete local file immediately so it doesn't leak when SIGKILL happens
-            if (apkFile.exists()) apkFile.delete()
-
-            onProgress(UpdateStatus.Success("Update staged! Restarting APK Manager..."))
-
-            // Detached execution: wait 2s to allow current process to finish output,
-            // then pm install, then relaunch MainActivity, then remove tmp file.
-            val script = "nohup sh -c 'sleep 2; pm install -r -d -t $remoteTmpApk && am start -n com.apkmanager.app/.MainActivity; rm -f $remoteTmpApk' >/dev/null 2>&1 &"
-            adbRepository.executeShell(script)
-
-            true
         } catch (e: Exception) {
             Log.e(TAG, "Self update error", e)
             onProgress(UpdateStatus.Error(e.message ?: "Self update error"))
             false
-        }
-    }
-
-    private fun verifySignatures(downloadedApk: File): Boolean {
-        return try {
-            val pm = context.packageManager
-            val flags = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                PackageManager.GET_SIGNING_CERTIFICATES
-            } else {
-                @Suppress("DEPRECATION")
-                PackageManager.GET_SIGNATURES
-            }
-            val archiveInfo = pm.getPackageArchiveInfo(downloadedApk.absolutePath, flags) ?: return false
-            val currentInfo = pm.getPackageInfo(context.packageName, flags)
-
-            val currentSignatures = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                currentInfo.signingInfo?.apkContentsSigners?.map { it.toByteArray() }
-            } else {
-                @Suppress("DEPRECATION")
-                currentInfo.signatures?.map { it.toByteArray() }
-            }
-
-            val archiveSignatures = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                archiveInfo.signingInfo?.apkContentsSigners?.map { it.toByteArray() }
-            } else {
-                @Suppress("DEPRECATION")
-                archiveInfo.signatures?.map { it.toByteArray() }
-            }
-
-            if (currentSignatures.isNullOrEmpty() || archiveSignatures.isNullOrEmpty()) {
-                return false
-            }
-
-            currentSignatures.any { cur ->
-                archiveSignatures.any { arc -> cur.contentEquals(arc) }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Signature verification error", e)
-            false
+        } finally {
+            temporary?.delete()
         }
     }
 }

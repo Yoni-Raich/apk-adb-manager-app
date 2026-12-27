@@ -12,8 +12,8 @@ android {
         applicationId = "com.apkmanager.app"
         minSdk = 30
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.5.2"
+        versionCode = 12
+        versionName = "1.6.0"
     }
 
     buildTypes {
@@ -35,8 +35,13 @@ android {
         jvmTarget = "17"
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     buildFeatures {
         compose = true
+        aidl = true
     }
 
     packaging {
@@ -69,6 +74,12 @@ dependencies {
     implementation(libs.bouncycastle.bcpkix)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kadb)
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
     testImplementation(libs.junit)
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     debugImplementation(libs.androidx.ui.tooling)
 }

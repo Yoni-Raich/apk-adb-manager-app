@@ -72,3 +72,6 @@
     <fields>;
     <methods>;
 }
+
+-keep class com.apkmanager.app.installer.LocalPackageService { *; }
+-keep class com.apkmanager.app.installer.IPackageActions** { *; }

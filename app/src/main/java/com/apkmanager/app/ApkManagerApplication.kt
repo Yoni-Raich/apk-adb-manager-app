@@ -1,7 +1,6 @@
 package com.apkmanager.app
 
 import android.app.Application
-import com.flyfishxu.kadb.cert.KadbCert
 import com.apkmanager.app.repository.AdbRepository
 import com.apkmanager.app.repository.PackageRepository
 import java.io.File
@@ -33,7 +32,6 @@ class ApkManagerApplication : Application() {
     override fun onCreate() {
         super.onCreate()
 
-        configureKadbIdentity()
         cleanStaleCache()
 
         gitHubClient = com.apkmanager.app.data.updater.GitHubClient()
@@ -51,25 +49,5 @@ class ApkManagerApplication : Application() {
                 File(cacheDir, sub).listFiles()?.forEach { it.delete() }
             }
         } catch (_: Exception) {}
-    }
-
-    private fun configureKadbIdentity() {
-        val identityDirectory = File(filesDir, "kadb_identity").apply { mkdirs() }
-        val certificateFile = File(identityDirectory, "certificate.pem")
-        val privateKeyFile = File(identityDirectory, "private_key.pem")
-
-        if (certificateFile.exists() && privateKeyFile.exists()) {
-            try {
-                KadbCert.set(certificateFile.readBytes(), privateKeyFile.readBytes())
-                return
-            } catch (_: Exception) {
-                certificateFile.delete()
-                privateKeyFile.delete()
-            }
-        }
-
-        val (certificate, privateKey) = KadbCert.get()
-        certificateFile.writeBytes(certificate)
-        privateKeyFile.writeBytes(privateKey)
     }
 }

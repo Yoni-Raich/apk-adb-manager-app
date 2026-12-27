@@ -29,7 +29,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        handleIntent(intent)
+        if (savedInstanceState == null) handleIntent(intent)
 
         setContent {
             ApkManagerTheme {
@@ -109,6 +109,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        return uris
+        return uris.filter { uri ->
+            when (uri.scheme) {
+                "content" -> uri.authority != null && uri.authority != "$packageName.shizuku"
+                "file" -> runCatching {
+                    val file = java.io.File(requireNotNull(uri.path)).canonicalFile
+                    file.path.startsWith("/storage/") && file.extension.equals("apk", ignoreCase = true)
+                }.getOrDefault(false)
+                else -> false
+            }
+        }
     }
 }

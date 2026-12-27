@@ -17,7 +17,7 @@ sealed class ConnectionState {
     data class Connected(val port: Int) : ConnectionState()
 
     /** An error occurred during connection or pairing. */
-    data class Error(val message: String) : ConnectionState()
+    data class Error(val message: String, val keyRejected: Boolean = false) : ConnectionState()
 
     val isConnected: Boolean get() = this is Connected
     val isLoading: Boolean get() = this is Pairing || this is Connecting

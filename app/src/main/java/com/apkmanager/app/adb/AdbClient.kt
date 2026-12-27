@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import com.flyfishxu.kadb.Kadb
+import com.flyfishxu.kadb.cert.KadbCert
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -48,12 +50,26 @@ class AdbClient(private val context: Context) {
                 .toList()
     }
 
-    private var client: Kadb? = null
-    private var installer: AdbInstaller? = null
+    private val identity = AdbIdentity(File(context.filesDir, "kadb_identity"))
+
+    private fun prepareIdentity(create: Boolean) {
+        val (cert, key) = identity.load(create)
+        KadbCert.set(cert, key)
+    }
+
+    suspend fun forgetIdentity() = withContext(Dispatchers.IO) {
+        connectionMutex.withLock {
+            disconnectInternal()
+            identity.forget()
+        }
+    }
+
+    @Volatile private var client: Kadb? = null
+    @Volatile private var installer: AdbInstaller? = null
     private val connectionMutex = Mutex()
 
     val isConnected: Boolean
-        get() = client?.connectionCheck() == true
+        get() = installer != null && client?.connectionCheck() == true
 
     /**
      * Actively verifies if the connection is live with a lightweight probe.
@@ -81,11 +97,15 @@ class AdbClient(private val context: Context) {
         port: Int,
         pairingCode: String
     ): AdbPairing.PairingResult = withContext(Dispatchers.IO) {
-        AdbPairing.pair(
-            host = HOST,
-            port = port,
-            pairingCode = pairingCode
-        )
+        connectionMutex.withLock {
+            try {
+                prepareIdentity(create = true)
+            } catch (e: Exception) {
+                Log.e(TAG, "Could not load ADB identity", e)
+                return@withLock AdbPairing.PairingResult.IdentityUnavailable
+            }
+            AdbPairing.pair(host = HOST, port = port, pairingCode = pairingCode)
+        }
     }
 
     suspend fun connect(port: Int): Result<Unit> = withContext(Dispatchers.IO) {
@@ -93,14 +113,15 @@ class AdbClient(private val context: Context) {
             try {
                 disconnectInternal()
 
+                prepareIdentity(create = false)
                 Log.d(TAG, "Connecting to $HOST:$port")
                 val newClient = Kadb.create(HOST, port, 10_000, 30_000)
+                client = newClient
                 val probe = newClient.shell("echo APK_MANAGER_CONNECTED")
                 check(probe.exitCode == 0 && probe.output.contains("APK_MANAGER_CONNECTED")) {
                     probe.allOutput.ifBlank { "ADB connection check failed" }
                 }
 
-                client = newClient
                 installer = AdbInstaller(newClient, context)
 
                 Log.d(TAG, "Connected to ADB daemon on port $port")

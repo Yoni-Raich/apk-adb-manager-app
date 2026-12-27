@@ -1,6 +1,7 @@
 package com.apkmanager.app.repository
 
 import android.content.Context
+import com.apkmanager.app.installer.DownloadPolicy
 import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.core.content.pm.PackageInfoCompat
@@ -53,73 +54,7 @@ class AppUpdateRepository(
         val trackedList = mutableListOf<TrackedApp>()
         val seenPackages = mutableSetOf<String>()
 
-        // 1. Explicitly query all known catalog packages & custom packages directly
-        val targetPackages = (KnownAppsCatalog.getAllKnownPackages() + customMap.keys).toSet()
-        for (pkgName in targetPackages) {
-            try {
-                val pkg = packageManager.getPackageInfo(pkgName, 0)
-                val known = KnownAppsCatalog.findKnownApp(pkgName)
-                val repo = customMap[pkgName] ?: known?.defaultRepo ?: continue
-
-                val appName = try {
-                    pkg.applicationInfo?.let { packageManager.getApplicationLabel(it).toString() }
-                        ?: known?.appName
-                        ?: pkgName
-                } catch (_: Exception) {
-                    known?.appName ?: pkgName
-                }
-
-                var versionName = pkg.versionName ?: ""
-                var versionCode = PackageInfoCompat.getLongVersionCode(pkg)
-
-                if (adbRepository.isConnected) {
-                    try {
-                        val adbInfo = adbRepository.getPackageInfo(pkgName)
-                        val adbVersion = adbInfo["versionName"]
-                        if (!adbVersion.isNullOrBlank()) {
-                            versionName = adbVersion
-                            versionCode = adbInfo["versionCode"]?.toLongOrNull() ?: versionCode
-                        }
-                    } catch (_: Exception) {}
-                }
-
-                trackedList.add(
-                    TrackedApp(
-                        packageName = pkgName,
-                        appName = appName,
-                        githubRepo = repo,
-                        installedVersionName = versionName,
-                        installedVersionCode = versionCode,
-                        status = UpdateStatus.Idle
-                    )
-                )
-                seenPackages.add(pkgName)
-            } catch (_: PackageManager.NameNotFoundException) {
-                // Check via ADB shell if connected
-                if (adbRepository.isConnected) {
-                    try {
-                        val adbInfo = adbRepository.getPackageInfo(pkgName)
-                        if (adbInfo.isNotEmpty() && !adbInfo["versionName"].isNullOrBlank()) {
-                            val known = KnownAppsCatalog.findKnownApp(pkgName)
-                            val repo = customMap[pkgName] ?: known?.defaultRepo ?: continue
-                            trackedList.add(
-                                TrackedApp(
-                                    packageName = pkgName,
-                                    appName = known?.appName ?: pkgName,
-                                    githubRepo = repo,
-                                    installedVersionName = adbInfo["versionName"] ?: "",
-                                    installedVersionCode = adbInfo["versionCode"]?.toLongOrNull() ?: 0L,
-                                    status = UpdateStatus.Idle
-                                )
-                            )
-                            seenPackages.add(pkgName)
-                        }
-                    } catch (_: Exception) {}
-                }
-            } catch (_: Exception) {}
-        }
-
-        // 2. Query all installed non-system packages for known apps or dynamic GitHub links
+        // Resolve installed versions and metadata in one PackageManager snapshot.
         try {
             val allPackages = packageManager.getInstalledPackages(PackageManager.GET_META_DATA)
             for (pkg in allPackages) {
@@ -133,15 +68,6 @@ class AppUpdateRepository(
                 // Check AndroidManifest meta-data
                 if (repo == null) {
                     repo = extractGitHubRepoFromMetaData(pkg)
-                }
-
-                // For non-system apps, check APK DEX strings if not found yet
-                val isSystem = (pkg.applicationInfo?.flags ?: 0) and android.content.pm.ApplicationInfo.FLAG_SYSTEM != 0
-                if (repo == null && !isSystem) {
-                    val apkPath = pkg.applicationInfo?.sourceDir
-                    if (apkPath != null) {
-                        repo = extractGitHubRepoFromApk(apkPath)
-                    }
                 }
 
                 if (repo == null) continue
@@ -187,9 +113,7 @@ class AppUpdateRepository(
             }
         }
 
-        trackedList.sortedBy { it.appName.lowercase() }.also {
-            android.util.Log.d("AppUpdater", "Discovered ${it.size} apps: ${it.map { app -> app.packageName }}")
-        }
+        trackedList.filterNot { it.packageName == context.packageName }.sortedBy { it.appName.lowercase() }
     }
 
     /**
@@ -226,9 +150,9 @@ class AppUpdateRepository(
         onProgress: (UpdateStatus) -> Unit
     ): Boolean = withContext(Dispatchers.IO) {
         val cacheDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val apkFile = File(cacheDir, "${app.packageName}_update.apk")
-
+        var temporary: File? = null
         try {
+            val apkFile = File.createTempFile("download-", ".apk", cacheDir).also { temporary = it }
             onProgress(UpdateStatus.Downloading(0f, 0L, asset.size))
 
             val downloadResult = gitHubClient.downloadAsset(asset, apkFile) { progress, downloaded, total ->
@@ -241,7 +165,8 @@ class AppUpdateRepository(
                 return@withContext false
             }
 
-            onProgress(UpdateStatus.Installing(if (adbRepository.isConnected) "Installing silently over ADB..." else "Confirm in Android's installer..."))
+            DownloadPolicy.check(context, apkFile, listOf(app.packageName), app.installedVersionName != "Not installed")
+            onProgress(UpdateStatus.Installing("Installing verified APK…"))
             when (val installResult = adbRepository.install(listOf(Uri.fromFile(apkFile)))) {
                 is AdbInstaller.InstallResult.Success -> {
                     onProgress(UpdateStatus.Success("Updated"))
@@ -255,6 +180,8 @@ class AppUpdateRepository(
         } catch (e: Exception) {
             onProgress(UpdateStatus.Error(e.message ?: "Unknown installation error"))
             false
+        } finally {
+            temporary?.delete()
         }
     }
 
@@ -332,12 +259,6 @@ class AppUpdateRepository(
         "mockk", "grpc", "protocolbuffers", "firebase", "apache", "open-telemetry",
         "apollographql", "insert-koin-io", "topjohnwu"
     )
-
-    private fun extractGitHubRepoFromApk(apkPath: String): String? {
-        // Raw byte-by-byte DEX scanning causes severe GC freezes and false positives.
-        // Apps are reliably identified via KnownAppsCatalog, StoreCatalog, user-added custom repos, and AndroidManifest metadata.
-        return null
-    }
 
     private fun extractRepoFromCandidate(text: String): String? {
         val apiPrefix = "api.github.com/repos/"

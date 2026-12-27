@@ -3,6 +3,10 @@ package com.apkmanager.app.data.updater
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -23,14 +27,25 @@ class GitHubClient {
         private const val CACHE_TTL_MS = 10 * 60 * 1000L // 10 minutes
     }
 
+    private val releaseSlots = Semaphore(3)
+    private val repoLocks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val releaseCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, GitHubRelease>>()
 
     /**
      * Fetches the latest release info for a given GitHub repository.
      * @param repo Repository identifier in "owner/repo" format.
      */
-    suspend fun getLatestRelease(repo: String, forceRefresh: Boolean = false): Result<GitHubRelease> = withContext(Dispatchers.IO) {
+    suspend fun getLatestRelease(repo: String, forceRefresh: Boolean = false): Result<GitHubRelease> {
         val cleanRepo = repo.trim().removePrefix("https://github.com/").trim('/')
+        if (!Regex("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+").matches(cleanRepo)) {
+            return Result.failure(IllegalArgumentException("Invalid GitHub repository."))
+        }
+        return repoLocks.computeIfAbsent(cleanRepo) { Mutex() }.withLock {
+            releaseSlots.withPermit { fetchRelease(cleanRepo, forceRefresh) }
+        }
+    }
+
+    private suspend fun fetchRelease(cleanRepo: String, forceRefresh: Boolean) = withContext(Dispatchers.IO) {
         if (!forceRefresh) {
             val cached = releaseCache[cleanRepo]
             if (cached != null && System.currentTimeMillis() - cached.first < CACHE_TTL_MS) {
@@ -231,6 +246,7 @@ class GitHubClient {
                 }
             }
 
+            check(redirects < MAX_REDIRECTS) { "Too many redirects" }
             val validConnection = connection ?: return@withContext Result.failure(Exception("Failed to open connection"))
             val totalBytes = if (asset.size > 0) asset.size else validConnection.contentLengthLong
 
@@ -268,7 +284,7 @@ class GitHubClient {
                 }
             }
 
-            if (destinationFile.length() < 4) {
+            if ((totalBytes > 0 && destinationFile.length() != totalBytes) || destinationFile.length() < 4) {
                 destinationFile.delete()
                 return@withContext Result.failure(Exception("Downloaded file is empty or truncated"))
             }

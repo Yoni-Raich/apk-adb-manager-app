@@ -69,6 +69,8 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
     val connection by viewModel.connectionState.collectAsStateWithLifecycle()
+    val local by adbRepository.local.state.collectAsStateWithLifecycle()
+    val localReady = local == com.apkmanager.app.installer.LocalPackages.State.READY
     val selfInfo by viewModel.selfUpdateInfo.collectAsStateWithLifecycle()
     val trackedApps by updaterViewModel.trackedApps.collectAsStateWithLifecycle()
     val storeItems by storeViewModel.filteredItems.collectAsStateWithLifecycle()
@@ -92,27 +94,50 @@ fun HomeScreen(
                 ) {
                     AppIcon(size = 36.dp, packageName = context.packageName)
                     Text("APK Manager", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                    AdbStatusButton(state = connection, onClick = onOpenWireless)
+                    if (!localReady) AdbStatusButton(state = connection, onClick = onOpenWireless)
                 }
             }
 
             item {
                 val (title, body, icon) = when {
-                    connection.isConnected -> Triple("Wireless ADB is on", "Silent installs ready · reconnects by itself", Icons.Default.VerifiedUser)
+                    localReady -> Triple("Shizuku is ready", "Install and remove apps without Wi-Fi", Icons.Default.VerifiedUser)
+                    connection.isConnected -> Triple("Wireless ADB is on", "Silent installs ready", Icons.Default.VerifiedUser)
                     connection.isLoading -> Triple("Connecting…", "Finding Wireless debugging on this phone", Icons.Default.WifiFind)
-                    else -> Triple("Wireless ADB is off", "Tap to connect — installs need it", Icons.Default.PhonelinkErase)
+                    else -> Triple("Android installer", "Tap to set up silent installs", Icons.Default.PhonelinkErase)
                 }
                 StatusBanner(
                     title = title,
                     body = body,
                     icon = icon,
-                    iconContainer = if (connection.isConnected) scheme.tertiary else if (connection.isLoading) scheme.primary else scheme.error,
-                    iconTint = if (connection.isConnected) scheme.onTertiary else if (connection.isLoading) scheme.onPrimary else scheme.onError,
-                    container = if (connection.isConnected || connection.isLoading) scheme.surfaceContainer else scheme.errorContainer,
+                    iconContainer = if (localReady || connection.isConnected) scheme.tertiary else scheme.primary,
+                    iconTint = if (localReady || connection.isConnected) scheme.onTertiary else scheme.onPrimary,
+                    container = if (localReady || connection.isConnected) scheme.tertiaryContainer else scheme.surfaceContainer,
                     onClick = onOpenWireless,
                     modifier = Modifier.padding(horizontal = 16.dp),
                     trailing = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = scheme.onSurfaceVariant) }
                 )
+            }
+
+            item {
+                Surface(
+                    onClick = onOpenInstaller,
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, scheme.outlineVariant),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, tint = scheme.primary)
+                        Column(Modifier.weight(1f)) {
+                            Text("Install from files", style = MaterialTheme.typography.titleSmall)
+                            Text("APK or split APK parts", style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                        }
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = scheme.onSurfaceVariant)
+                    }
+                }
             }
 
             val info = selfInfo
@@ -181,27 +206,7 @@ fun HomeScreen(
                 }
             }
 
-            item {
-                Surface(
-                    onClick = onOpenInstaller,
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, scheme.outlineVariant),
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(16.dp)
-                    ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, tint = scheme.primary)
-                        Column(Modifier.weight(1f)) {
-                            Text("Install from files", style = MaterialTheme.typography.titleSmall)
-                            Text("APK or split APK parts", style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
-                        }
-                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = scheme.onSurfaceVariant)
-                    }
-                }
-            }
+
         }
     }
 }
@@ -223,7 +228,7 @@ private fun SelfUpdateCard(info: SelfUpdateRepository.SelfUpdateInfo, onUpdate: 
                     Text("UPDATE AVAILABLE", style = MaterialTheme.typography.labelMedium, color = scheme.primary)
                     Text("APK Manager ${info.latestRelease?.cleanVersion.orEmpty()}", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        status.progressText() ?: "You have ${info.currentVersionName} · installs over ADB",
+                        status.progressText() ?: "You have ${info.currentVersionName}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (status is UpdateStatus.Error) scheme.error else scheme.onSurfaceVariant
                     )

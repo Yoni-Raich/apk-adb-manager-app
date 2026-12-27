@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.update
 
 /**
  * ViewModel for managing GitHub app updates.
@@ -29,9 +31,10 @@ class UpdaterViewModel(
     private val _installedApps = MutableStateFlow<List<com.apkmanager.app.data.updater.InstalledAppOption>>(emptyList())
     val installedApps: StateFlow<List<com.apkmanager.app.data.updater.InstalledAppOption>> = _installedApps.asStateFlow()
 
+    private var refreshJob: kotlinx.coroutines.Job? = null
+
     init {
         loadAndCheckUpdates()
-        loadInstalledApps()
     }
 
     /**
@@ -56,39 +59,24 @@ class UpdaterViewModel(
     /**
      * Discovers installed GitHub apps and checks for new releases.
      */
-    fun loadAndCheckUpdates() {
-        viewModelScope.launch {
+    fun loadAndCheckUpdates() = refresh(discover = true)
+    fun checkForUpdates() = refresh(discover = false)
+
+    private fun refresh(discover: Boolean) {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             _isRefreshing.value = true
-            val discovered = appUpdateRepository.discoverTrackedApps()
-            _trackedApps.value = discovered.map { it.copy(status = UpdateStatus.Checking) }
-            _isRefreshing.value = false
-
-            // Check updates concurrently for each app
-            discovered.forEach { app ->
-                launch {
-                    val updated = appUpdateRepository.checkUpdate(app)
-                    updateAppInList(updated)
+            try {
+                val apps = if (discover) appUpdateRepository.discoverTrackedApps() else _trackedApps.value
+                _trackedApps.value = apps.map { it.copy(status = UpdateStatus.Checking) }
+                coroutineScope {
+                    apps.forEach { app ->
+                        launch { updateAppInList(appUpdateRepository.checkUpdate(app)) }
+                    }
                 }
+            } finally {
+                if (kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.isCancelled != true) _isRefreshing.value = false
             }
-        }
-    }
-
-    /**
-     * Checks updates for all currently tracked apps.
-     */
-    fun checkForUpdates() {
-        viewModelScope.launch {
-            _isRefreshing.value = true
-            val currentList = _trackedApps.value
-            _trackedApps.value = currentList.map { it.copy(status = UpdateStatus.Checking) }
-
-            currentList.forEach { app ->
-                launch {
-                    val updated = appUpdateRepository.checkUpdate(app)
-                    updateAppInList(updated)
-                }
-            }
-            _isRefreshing.value = false
         }
     }
 
@@ -171,12 +159,7 @@ class UpdaterViewModel(
     }
 
     private fun updateAppInList(updatedApp: TrackedApp) {
-        val current = _trackedApps.value.toMutableList()
-        val index = current.indexOfFirst { it.packageName == updatedApp.packageName }
-        if (index != -1) {
-            current[index] = updatedApp
-            _trackedApps.value = current
-        }
+        _trackedApps.update { apps -> apps.map { if (it.packageName == updatedApp.packageName) updatedApp else it } }
     }
 
     class Factory(

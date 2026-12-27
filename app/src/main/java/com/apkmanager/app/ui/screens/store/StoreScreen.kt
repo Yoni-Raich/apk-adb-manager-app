@@ -57,6 +57,7 @@ fun StoreScreen(
     onOpenWireless: () -> Unit
 ) {
     val context = LocalContext.current
+    androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.loadCatalog() }
     val items by viewModel.filteredItems.collectAsStateWithLifecycle()
     val query by viewModel.searchQuery.collectAsStateWithLifecycle()
     val categories by viewModel.categories.collectAsStateWithLifecycle()

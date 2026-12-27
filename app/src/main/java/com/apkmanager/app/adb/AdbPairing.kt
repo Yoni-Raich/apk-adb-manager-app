@@ -42,6 +42,7 @@ class AdbPairing {
      */
     sealed class PairingResult {
         data object Success : PairingResult()
+        data object IdentityUnavailable : PairingResult()
         data class Failure(val error: String) : PairingResult()
     }
 }

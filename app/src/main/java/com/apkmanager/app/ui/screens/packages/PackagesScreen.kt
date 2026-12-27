@@ -30,7 +30,20 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -70,7 +83,9 @@ fun PackagesScreen(
     val packages = remember(allPackages, showSystem) { allPackages.filter { it.isSystemApp == showSystem } }
     val selected by viewModel.selectedPackage.collectAsStateWithLifecycle()
     val uninstallResult by viewModel.uninstallResult.collectAsStateWithLifecycle()
-    val connection by adbRepository.connectionState.collectAsStateWithLifecycle()
+    var pending by remember { mutableStateOf<PackageInfo?>(null) }
+    val listState = rememberLazyListState()
+    val scheme = MaterialTheme.colorScheme
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(uninstallResult) {
@@ -80,58 +95,99 @@ fun PackagesScreen(
         }
     }
 
-    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { padding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(bottom = 24.dp)
-        ) {
-            item {
-                Text(
-                    "Installed apps",
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp)
-                )
-            }
-            item {
-                SearchPill(query, viewModel::updateSearchQuery, "Name or package", Modifier.padding(horizontal = 16.dp))
-            }
-            item {
-                Row(
-                    Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    TypeChip("User apps", !showSystem) { if (showSystem) viewModel.toggleSystemApps() }
-                    TypeChip("System apps", showSystem) { if (!showSystem) viewModel.toggleSystemApps() }
-                }
-            }
-            if (isLoading) {
-                item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) }
-            }
-            if (!isLoading && packages.isEmpty()) {
-                item {
-                    EmptyState(icon = Icons.Default.Apps, title = "No apps", body = "Nothing matches your search.")
-                }
-            }
-            items(packages, key = { it.packageName }) { pkg ->
-                val label = rememberAppLabel(pkg.packageName, pkg.displayName)
-                AppListRow(
-                    title = label,
-                    subtitle = "${pkg.packageName} · ${pkg.versionName.ifBlank { pkg.versionDisplay }}",
-                    icon = { AppIcon(size = 48.dp, packageName = pkg.packageName) },
-                    onClick = { viewModel.selectPackage(pkg) }
-                )
-            }
-        }
+    BackHandler(enabled = selected != null && pending == null) { viewModel.clearSelection() }
+    pending?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("Uninstall ${rememberAppLabel(target.packageName, target.displayName)}?") },
+            text = { Text("${target.packageName}\n\nThis removes the app and its local data from this profile.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    pending = null
+                    viewModel.uninstallPackage(context, target.packageName)
+                }) { Text("Uninstall", color = scheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { pending = null }) { Text("Cancel") } }
+        )
     }
-
-    selected?.let { pkg ->
-        ModalBottomSheet(onDismissRequest = viewModel::clearSelection) {
-            AppActionsSheet(
-                pkg = pkg,
-                onOpen = { openApp(context, pkg.packageName); viewModel.clearSelection() },
-                onDetails = { openAppDetails(context, pkg.packageName); viewModel.clearSelection() },
-                onUninstall = { viewModel.uninstallPackage(context, pkg.packageName) }
-            )
+    Scaffold(snackbarHost = { SnackbarHost(snackbarHostState) }) { padding ->
+        BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
+            val wide = maxWidth >= 720.dp
+            Row(Modifier.fillMaxSize()) {
+                if (wide || selected == null) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        contentPadding = PaddingValues(bottom = 24.dp)
+                    ) {
+                        item {
+                            Text(
+                                "Installed apps",
+                                style = MaterialTheme.typography.titleLarge,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 12.dp)
+                            )
+                        }
+                        item {
+                            SearchPill(query, viewModel::updateSearchQuery, "Name or package", Modifier.padding(horizontal = 16.dp))
+                        }
+                        item {
+                            Row(
+                                Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                TypeChip("User apps", !showSystem) { if (showSystem) viewModel.toggleSystemApps() }
+                                TypeChip("System apps", showSystem) { if (!showSystem) viewModel.toggleSystemApps() }
+                            }
+                        }
+                        if (isLoading) {
+                            item { LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) }
+                        }
+                        if (!isLoading && packages.isEmpty()) {
+                            item {
+                                EmptyState(icon = Icons.Default.Apps, title = "No apps", body = "Nothing matches your search.")
+                            }
+                        }
+                        items(packages, key = { it.packageName }) { pkg ->
+                            val label = rememberAppLabel(pkg.packageName, pkg.displayName)
+                            Box(Modifier.background(if (selected?.packageName == pkg.packageName)
+                                scheme.secondaryContainer else scheme.surface)) {
+                                AppListRow(
+                                    title = label,
+                                    subtitle = "${pkg.packageName} · ${pkg.versionName.ifBlank { pkg.versionDisplay }}",
+                                    icon = { AppIcon(size = 48.dp, packageName = pkg.packageName) },
+                                    onClick = { viewModel.selectPackage(pkg) }
+                                )
+                            }
+                        }
+                    }
+                }
+                if (wide || selected != null) {
+                    Surface(
+                        modifier = Modifier.weight(1.12f).fillMaxHeight().padding(if (wide) 12.dp else 0.dp),
+                        shape = RoundedCornerShape(if (wide) 28.dp else 0.dp),
+                        color = if (wide) scheme.surfaceContainerLow else scheme.surface
+                    ) {
+                        val pkg = selected
+                        if (pkg == null) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                EmptyState(Icons.Default.Info, "Select an app", "See its version, package name and actions.")
+                            }
+                        } else {
+                            Column(Modifier.verticalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+                                TextButton(onClick = viewModel::clearSelection, modifier = Modifier.padding(horizontal = 12.dp)) {
+                                    Text(if (wide) "Close details" else "Back to apps")
+                                }
+                                AppDetails(
+                                    pkg = pkg,
+                                    onOpen = { openApp(context, pkg.packageName) },
+                                    onDetails = { openAppDetails(context, pkg.packageName) },
+                                    onUninstall = { pending = pkg }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -149,7 +205,7 @@ private fun TypeChip(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun AppActionsSheet(pkg: PackageInfo, onOpen: () -> Unit, onDetails: () -> Unit, onUninstall: () -> Unit) {
+private fun AppDetails(pkg: PackageInfo, onOpen: () -> Unit, onDetails: () -> Unit, onUninstall: () -> Unit) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
     val canOpen = remember(pkg.packageName) { context.packageManager.getLaunchIntentForPackage(pkg.packageName) != null }
@@ -167,10 +223,16 @@ private fun AppActionsSheet(pkg: PackageInfo, onOpen: () -> Unit, onDetails: () 
             }
         }
         HorizontalDivider(Modifier.padding(vertical = 8.dp), color = scheme.outlineVariant)
+        ListItem(
+            headlineContent = { Text(if (pkg.isSystemApp) "System app" else "User app") },
+            supportingContent = { Text("Target SDK ${pkg.targetSdk.ifBlank { "unknown" }}") },
+            colors = ListItemDefaults.colors(containerColor = androidx.compose.ui.graphics.Color.Transparent),
+            modifier = Modifier.padding(horizontal = 8.dp)
+        )
         if (canOpen) SheetAction(Icons.AutoMirrored.Filled.OpenInNew, "Open", onOpen)
         SheetAction(Icons.Default.Info, "App details", onDetails)
-        if (!pkg.isSystemApp) {
-            SheetAction(Icons.Default.Delete, "Uninstall silently", onUninstall, tint = scheme.error)
+        if (!pkg.isSystemApp && pkg.packageName != context.packageName) {
+            SheetAction(Icons.Default.Delete, "Uninstall", onUninstall, tint = scheme.error)
         }
     }
 }

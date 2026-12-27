@@ -2,6 +2,10 @@ package com.apkmanager.app.repository
 
 import android.content.Context
 import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -14,9 +18,11 @@ import com.apkmanager.app.adb.AdbServiceDiscovery
 import com.apkmanager.app.data.ConnectionState
 import com.apkmanager.app.data.PreferencesManager
 import com.apkmanager.app.installer.SystemInstaller
+import com.apkmanager.app.installer.LocalPackages
 import com.apkmanager.app.util.WirelessDebugging
 import com.apkmanager.app.util.WirelessStatus
-import com.flyfishxu.kadb.cert.KadbCert
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,6 +66,8 @@ class AdbRepository(private val context: Context) {
         data class Failed(val message: String) : PairOutcome()
     }
 
+    val local = LocalPackages(context)
+    private val operations = Mutex()
     private val adbClient = AdbClient(context)
     private val preferencesManager = PreferencesManager(context)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -85,17 +93,40 @@ class AdbRepository(private val context: Context) {
 
     val isConnected: Boolean get() = adbClient.isConnected
 
-    /** Connect ports already tried automatically since the last foreground; avoids retry loops. */
-    private val attemptedPorts = mutableSetOf<Int>()
+    // Foreground, discovery and install requests can all arrive while the port is changing.
+    private val session = Mutex()
+    @Volatile private var foreground = false
+    @Volatile private var autoConnectSuppressed = false
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    private var activeWifi: Network? = null
+    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = networkChanged(network, true)
+        override fun onLost(network: Network) = networkChanged(network, false)
+    }
 
-    /** Set when the user disconnects on purpose; auto-connect stays off until they connect again. */
-    private var autoConnectSuppressed = false
+    private fun networkChanged(network: Network, available: Boolean) {
+        scope.launch {
+            if (!foreground || (!available && activeWifi != network)) return@launch
+            val previous = activeWifi
+            activeWifi = if (available) network else null
+            val previousStatus = wirelessStatus.value
+            refreshWirelessStatus()
+            // Android also reports the current network immediately upon registration.
+            if (available && previous == null && previousStatus.wifi && previousStatus == wirelessStatus.value) return@launch
+            connectDiscovery.stopDiscovery()
+            resumeWireless()
+        }
+    }
 
     init {
         scope.launch {
             connectDiscovery.services.collect { services ->
                 val port = services.firstOrNull()?.port ?: return@collect
-                if (attemptedPorts.add(port)) autoConnect(port)
+                session.withLock {
+                    if (!foreground || connectDiscovery.services.value.none { it.port == port }) return@withLock
+                    if ((_connectionState.value as? ConnectionState.Connected)?.port == port && isConnected) return@withLock
+                    verifyLocked()
+                }
             }
         }
         observeWirelessSettings()
@@ -103,11 +134,24 @@ class AdbRepository(private val context: Context) {
 
     private fun observeWirelessSettings() {
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
-            override fun onChange(selfChange: Boolean) = refreshWirelessStatus()
+            override fun onChange(selfChange: Boolean) {
+                val wasOn = _wirelessStatus.value.wirelessDebugging
+                refreshWirelessStatus()
+                if (foreground && wasOn != _wirelessStatus.value.wirelessDebugging) {
+                    if (_wirelessStatus.value.wirelessDebugging) scope.launch { resumeWireless() }
+                    else {
+                        connectDiscovery.stopDiscovery()
+                        scope.launch { session.withLock { if (isConnected || connectionState.value.isConnected) verifyLocked() } }
+                    }
+                }
+            }
         }
         val resolver = context.contentResolver
         resolver.registerContentObserver(
             Settings.Global.getUriFor(WirelessDebugging.ADB_WIFI_ENABLED), false, observer
+        )
+        resolver.registerContentObserver(
+            Settings.Global.getUriFor(WirelessDebugging.ADB_ALLOWED_CONNECTION_TIME), false, observer
         )
         resolver.registerContentObserver(
             Settings.Global.getUriFor(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED), false, observer
@@ -120,17 +164,28 @@ class AdbRepository(private val context: Context) {
 
     /** Call when the app comes to the foreground. */
     fun onForeground() {
-        attemptedPorts.clear()
+        if (foreground) return
+        foreground = true
+        local.refresh()
         refreshWirelessStatus()
-        connectDiscovery.startDiscovery(AdbServiceDiscovery.SERVICE_TYPE_CONNECT)
-        scope.launch {
-            ensureWirelessDebuggingOn()
-            verifyOrReconnect()
-        }
+        val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+        runCatching { connectivity?.registerNetworkCallback(request, wifiCallback) }
+            .onFailure { Log.w(TAG, "Wi-Fi monitoring unavailable", it) }
+        scope.launch { resumeWireless() }
     }
 
-    /** Call when the app leaves the foreground. */
+    private suspend fun resumeWireless() {
+        if (!foreground) return
+        if (!autoConnectSuppressed && preferencesManager.autoConnect.first()) ensureWirelessDebuggingOn()
+        if (!foreground) return
+        if (_wirelessStatus.value.wirelessDebugging) connectDiscovery.startDiscovery()
+        verifyOrReconnect()
+    }
+
     fun onBackground() {
+        foreground = false
+        activeWifi = null
+        runCatching { connectivity?.unregisterNetworkCallback(wifiCallback) }
         connectDiscovery.stopDiscovery()
     }
 
@@ -140,8 +195,9 @@ class AdbRepository(private val context: Context) {
      */
     private suspend fun ensureWirelessDebuggingOn() {
         val status = _wirelessStatus.value
-        if (status.wirelessDebugging || !status.canSelfEnable || !status.wifi) return
+        if (!status.developerOptions || status.wirelessDebugging || !status.canSelfEnable || !status.wifi) return
         if (!preferencesManager.isPaired.first() || !preferencesManager.keepWirelessDebuggingOn.first()) return
+        if (!foreground || autoConnectSuppressed) return
         if (WirelessDebugging.enable(context)) {
             Log.d(TAG, "Wireless Debugging re-enabled automatically")
         }
@@ -152,36 +208,51 @@ class AdbRepository(private val context: Context) {
      * Actively tests if the ADB connection is truly responsive.
      * If broken, reconnects to the discovered mDNS port or the last known port.
      */
-    suspend fun verifyOrReconnect(): Boolean {
+    suspend fun verifyOrReconnect(): Boolean = session.withLock { verifyLocked() }
+
+    private suspend fun verifyLocked(explicit: Boolean = false): Boolean {
         if (adbClient.isConnected && adbClient.ping()) {
-            if (_connectionState.value !is ConnectionState.Connected) {
+            if (!_connectionState.value.isConnected) {
                 _connectionState.value = ConnectionState.Connected(preferencesManager.lastPort.first())
             }
             return true
         }
-        if (_connectionState.value.isLoading) return false
-        _connectionState.value = ConnectionState.Disconnected
-
+        if (_connectionState.value.isConnected) _connectionState.value = ConnectionState.Disconnected
         if (autoConnectSuppressed || !preferencesManager.isPaired.first()) return false
+        if (!explicit && !preferencesManager.autoConnect.first()) return false
+        val status = wirelessStatus.value
+        if (!status.wifi || !status.wirelessDebugging) {
+            _connectionState.value = ConnectionState.Disconnected
+            return false
+        }
 
-        val discoveredPort = connectDiscovery.services.value.firstOrNull()?.port
-        val savedPort = preferencesManager.lastPort.first()
-        val targetPort = discoveredPort ?: savedPort.takeIf { it > 0 } ?: return false
-        return connect(targetPort) && adbClient.ping()
+        val saved = preferencesManager.lastPort.first()
+        return tryConnectionPorts(saved, { connectDiscovery.services.value.firstOrNull()?.port }) {
+            connectLocked(it)
+        }
     }
 
-    /** Explicit user request to connect again, also after a manual disconnect. */
-    suspend fun reconnect(): Boolean {
+    suspend fun reconnect(): Boolean = session.withLock {
         autoConnectSuppressed = false
-        attemptedPorts.clear()
-        return verifyOrReconnect()
+        refreshWirelessStatus()
+        connectDiscovery.startDiscovery()
+        verifyLocked(explicit = true)
     }
 
     /**
      * Pairs with just the 6-digit [code]. The pairing port comes from mDNS unless
      * [pairingPort] is given. On success, waits for the connect endpoint and connects.
      */
-    suspend fun pairAndConnect(code: String, pairingPort: Int? = null): PairOutcome {
+    suspend fun pairAndConnect(code: String, pairingPort: Int? = null): PairOutcome = session.withLock {
+        try {
+            pairLocked(code, pairingPort)
+        } finally {
+            if (_connectionState.value.isLoading) _connectionState.value = ConnectionState.Disconnected
+            if (!foreground) connectDiscovery.stopDiscovery()
+        }
+    }
+
+    private suspend fun pairLocked(code: String, pairingPort: Int?): PairOutcome {
         val port = pairingPort ?: awaitPairingPort()
             ?: return PairOutcome.Failed(
                 "Couldn't find the pairing screen. Open \"Pair device with pairing code\" in Wireless debugging and try again."
@@ -192,6 +263,9 @@ class AdbRepository(private val context: Context) {
             is AdbPairing.PairingResult.Success -> {
                 preferencesManager.saveIsPaired(true)
                 autoConnectSuppressed = false
+            }
+            AdbPairing.PairingResult.IdentityUnavailable -> {
+                return PairOutcome.Failed("Cannot read the saved key. Retry first. To reset it, open Wireless ADB, then Advanced and Forget pairing.")
             }
             is AdbPairing.PairingResult.Failure -> {
                 Log.w(TAG, "Pairing failed: ${result.error}")
@@ -207,8 +281,7 @@ class AdbRepository(private val context: Context) {
         }
         _connectionState.value = ConnectionState.Disconnected
         if (connectPort == null) return PairOutcome.PairedNotConnected
-        attemptedPorts.add(connectPort)
-        return if (connect(connectPort)) PairOutcome.Connected else PairOutcome.PairedNotConnected
+        return if (connectLocked(connectPort)) PairOutcome.Connected else PairOutcome.PairedNotConnected
     }
 
     /** Waits briefly for the system pairing dialog to advertise its port. */
@@ -222,11 +295,27 @@ class AdbRepository(private val context: Context) {
     /**
      * Connects to the ADB daemon on [port].
      */
-    suspend fun connect(port: Int): Boolean {
-        _connectionState.value = ConnectionState.Connecting(port)
+    suspend fun connect(port: Int): Boolean = session.withLock {
         autoConnectSuppressed = false
+        connectLocked(port)
+    }
 
+    private suspend fun connectLocked(port: Int): Boolean {
+        _connectionState.value = ConnectionState.Connecting(port)
+        try {
+            return openPort(port)
+        } finally {
+            if (_connectionState.value.isLoading) _connectionState.value = ConnectionState.Disconnected
+        }
+    }
+
+    private suspend fun openPort(port: Int): Boolean {
         val result = adbClient.connect(port)
+        if (autoConnectSuppressed) {
+            adbClient.disconnect()
+            _connectionState.value = ConnectionState.Disconnected
+            return false
+        }
 
         return if (result.isSuccess) {
             preferencesManager.saveLastPort(port)
@@ -234,7 +323,7 @@ class AdbRepository(private val context: Context) {
             scope.launch { grantSecureSettingsIfNeeded() }
             true
         } else {
-            _connectionState.value = ConnectionState.Error(mapConnectionError(result.exceptionOrNull()))
+            _connectionState.value = connectionError(result.exceptionOrNull())
             false
         }
     }
@@ -264,24 +353,6 @@ class AdbRepository(private val context: Context) {
     }
 
     /**
-     * Maps raw connection exceptions to user-friendly error messages.
-     */
-    private fun mapConnectionError(exception: Throwable?): String {
-        val message = exception?.message ?: exception?.toString() ?: return "Couldn't connect."
-        return when {
-            message.contains("CERTIFICATE_UNKNOWN", ignoreCase = true) ->
-                "This phone no longer trusts APK Manager. Pair again."
-            message.contains("SSL", ignoreCase = true) || message.contains("TLS", ignoreCase = true) ->
-                "Secure handshake failed. Pair again."
-            message.contains("refused", ignoreCase = true) ->
-                "Wireless debugging isn't accepting connections. Turn it off and on."
-            message.contains("timeout", ignoreCase = true) || message.contains("timed out", ignoreCase = true) ->
-                "Connection timed out. Check that Wireless debugging is on."
-            else -> message
-        }
-    }
-
-    /**
      * Disconnects on purpose; auto-connect stays off until the user connects again.
      */
     fun disconnect() {
@@ -291,39 +362,39 @@ class AdbRepository(private val context: Context) {
     }
 
     /**
-     * Connects automatically to a port validated by current discovery.
-     */
-    private suspend fun autoConnect(port: Int): Boolean {
-        if (autoConnectSuppressed || isConnected || connectionState.value.isLoading) return false
-        if (!preferencesManager.isPaired.first() || !preferencesManager.autoConnect.first()) return false
-        if (connectDiscovery.services.value.none { it.port == port }) return false
-        return connect(port)
-    }
-
-    /**
      * Pushes a local file to a remote destination via ADB sync.
      */
     suspend fun pushFile(localFile: java.io.File, remotePath: String) {
         adbClient.pushFile(localFile, remotePath)
     }
 
-    /**
-     * Installs one APK or all parts of a split APK: silently over ADB when connected,
-     * otherwise through Android's installer, which asks the user to confirm.
-     */
-    suspend fun install(apkUris: List<Uri>): AdbInstaller.InstallResult {
-        if (!verifyOrReconnect()) return SystemInstaller.install(context, apkUris)
-        return if (apkUris.size == 1) adbClient.installApk(apkUris[0]) else adbClient.installSplitApks(apkUris)
+    /** Serialize commits and never retry a mutation on a different backend. */
+    suspend fun install(apkUris: List<Uri>): AdbInstaller.InstallResult = operations.withLock {
+        try {
+            local.refresh()
+            when {
+                local.state.value == LocalPackages.State.READY -> local.install(apkUris)
+                !verifyOrReconnect() -> SystemInstaller.install(context, apkUris)
+                apkUris.size == 1 -> adbClient.installApk(apkUris.first())
+                else -> adbClient.installSplitApks(apkUris)
+            }
+        } catch (e: Exception) {
+            AdbInstaller.InstallResult.Failure(e.message ?: "Install failed")
+        }
     }
 
-    /**
-     * Uninstalls a package. Verifies active connection first.
-     */
-    suspend fun uninstallPackage(packageName: String): AdbInstaller.InstallResult {
-        if (!verifyOrReconnect()) {
-            return AdbInstaller.InstallResult.Failure(ADB_REQUIRED_MESSAGE)
+    suspend fun uninstallPackage(packageName: String): AdbInstaller.InstallResult = operations.withLock {
+        try {
+            require(AdbClient.isValidPackageName(packageName))
+            local.refresh()
+            when {
+                local.state.value == LocalPackages.State.READY -> local.uninstall(packageName)
+                verifyOrReconnect() -> adbClient.uninstallPackage(packageName)
+                else -> AdbInstaller.InstallResult.Failure(ADB_REQUIRED_MESSAGE)
+            }
+        } catch (e: Exception) {
+            AdbInstaller.InstallResult.Failure(e.message ?: "Uninstall failed")
         }
-        return adbClient.uninstallPackage(packageName)
     }
 
     /**
@@ -378,31 +449,15 @@ class AdbRepository(private val context: Context) {
      */
     fun getPreferences(): PreferencesManager = preferencesManager
 
-    /**
-     * Clears the pairing state and regenerates the TLS identity.
-     * Use when the device rejects the certificate (stale pairing).
-     */
-    suspend fun clearPairingState() {
+    suspend fun clearPairingState() = session.withLock {
         disconnect()
-        autoConnectSuppressed = false
         preferencesManager.saveIsPaired(false)
         preferencesManager.saveLastPort(0)
-
-        // Delete persisted identity files so a fresh key pair is generated on next pair
-        val identityDir = java.io.File(context.filesDir, "kadb_identity")
-        identityDir.listFiles()?.forEach { it.delete() }
-
-        // Regenerate KadbCert by calling get() which generates a fresh key pair internally
         try {
-            val (cert, key) = KadbCert.get()
-            val certFile = java.io.File(identityDir.apply { mkdirs() }, "certificate.pem")
-            val keyFile = java.io.File(identityDir, "private_key.pem")
-            certFile.writeBytes(cert)
-            keyFile.writeBytes(key)
+            adbClient.forgetIdentity()
         } catch (e: Exception) {
-            android.util.Log.e("AdbRepository", "Failed to regenerate TLS certificate", e)
+            Log.w(TAG, "Could not remove pairing", e)
+            _connectionState.value = ConnectionState.Error("Could not remove the saved key.")
         }
-
-        _connectionState.value = ConnectionState.Disconnected
     }
 }

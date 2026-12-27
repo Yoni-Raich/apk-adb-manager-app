@@ -20,7 +20,8 @@ data class WirelessStatus(
     val developerOptions: Boolean = false,
     val wifi: Boolean = false,
     val wirelessDebugging: Boolean = false,
-    val canSelfEnable: Boolean = false
+    val canSelfEnable: Boolean = false,
+    val authorizationTimeoutMs: Long? = null
 )
 
 /**
@@ -38,11 +39,16 @@ object WirelessDebugging {
     /** Settings.Global key for Wireless Debugging (hidden constant ADB_WIFI_ENABLED). */
     const val ADB_WIFI_ENABLED = "adb_wifi_enabled"
 
+    const val ADB_ALLOWED_CONNECTION_TIME = "adb_allowed_connection_time"
+
     fun status(context: Context) = WirelessStatus(
         developerOptions = globalFlag(context, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
         wifi = isOnWifi(context),
         wirelessDebugging = globalFlag(context, ADB_WIFI_ENABLED),
-        canSelfEnable = canWriteSecureSettings(context)
+        canSelfEnable = canWriteSecureSettings(context),
+        authorizationTimeoutMs = runCatching {
+            Settings.Global.getLong(context.contentResolver, ADB_ALLOWED_CONNECTION_TIME)
+        }.getOrNull()
     )
 
     fun canWriteSecureSettings(context: Context): Boolean =

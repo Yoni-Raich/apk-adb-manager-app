@@ -166,11 +166,12 @@ fun AppIconImage(
     contentFallback: (@Composable () -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val iconBitmap by produceState<ImageBitmap?>(initialValue = null, key1 = packageName, key2 = uri) {
-        if (!packageName.isNullOrBlank()) {
-            value = AppIconHelper.getInstalledAppIcon(context, packageName)
-        } else if (uri != null) {
-            value = AppIconHelper.getApkUriIcon(context, uri)
+    var iconBitmap by remember(packageName, uri) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(packageName, uri) {
+        iconBitmap = when {
+            !packageName.isNullOrBlank() -> AppIconHelper.getInstalledAppIcon(context, packageName)
+            uri != null -> AppIconHelper.getApkUriIcon(context, uri)
+            else -> null
         }
     }
 

@@ -181,6 +181,7 @@ fun UpdaterScreen(
     }
 
     if (showAdd) {
+        androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.loadInstalledApps() }
         AddRepoDialog(
             installedApps = installedApps,
             onDismiss = { showAdd = false },

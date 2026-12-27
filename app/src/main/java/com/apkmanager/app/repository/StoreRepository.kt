@@ -1,6 +1,7 @@
 package com.apkmanager.app.repository
 
 import android.content.Context
+import com.apkmanager.app.installer.DownloadPolicy
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.util.Base64
@@ -44,6 +45,14 @@ class StoreRepository(
             "https://api.github.com/repos/Yoni-Raich/apk-adb-manager-app/contents/store_apps.json"
         private const val CONNECT_TIMEOUT_MS = 8000
         private const val READ_TIMEOUT_MS = 10000
+    }
+
+    suspend fun preview(): List<StoreAppItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            context.assets.open("store_apps.json").bufferedReader().use { reader ->
+                parseCatalogJson(reader.readText()).map { StoreAppItem(it) }
+            }
+        }.getOrDefault(emptyList())
     }
 
     private var cachedStoreApps: List<StoreApp>? = null
@@ -147,7 +156,7 @@ class StoreRepository(
                     if (singlePkg.isNotEmpty()) packageNames.add(singlePkg)
                 }
 
-                if (id.isNotBlank() && githubRepo.isNotBlank()) {
+                if (id.isNotBlank() && githubRepo.isNotBlank() && packageNames.isNotEmpty() && result.none { it.id == id }) {
                     result.add(
                         StoreApp(
                             id = id,
@@ -193,19 +202,7 @@ class StoreRepository(
                             versionCode = PackageInfoCompat.getLongVersionCode(pInfo)
                             break
                         } catch (_: PackageManager.NameNotFoundException) {
-                            // Check via ADB shell if connected
-                            if (adbRepository.isConnected) {
-                                try {
-                                    val adbInfo = adbRepository.getPackageInfo(pkgName)
-                                    if (adbInfo.isNotEmpty() && !adbInfo["versionName"].isNullOrBlank()) {
-                                        isInstalled = true
-                                        installedPkg = pkgName
-                                        versionName = adbInfo["versionName"] ?: ""
-                                        versionCode = adbInfo["versionCode"]?.toLongOrNull() ?: 0L
-                                        break
-                                    }
-                                } catch (_: Exception) {}
-                            }
+                            continue
                         }
                     }
 
@@ -273,9 +270,9 @@ class StoreRepository(
         }
 
         val cacheDir = File(context.cacheDir, "store_downloads").apply { mkdirs() }
-        val apkFile = File(cacheDir, "${item.app.id}_${asset.name}")
-
+        var temporary: File? = null
         try {
+            val apkFile = File.createTempFile("download-", ".apk", cacheDir).also { temporary = it }
             onProgress(UpdateStatus.Downloading(0f, 0L, asset.size))
 
             val downloadResult = gitHubClient.downloadAsset(asset, apkFile) { progress, downloaded, total ->
@@ -288,7 +285,8 @@ class StoreRepository(
                 return@withContext false
             }
 
-            onProgress(UpdateStatus.Installing(if (adbRepository.isConnected) "Installing silently over ADB..." else "Confirm in Android's installer..."))
+            DownloadPolicy.check(context, apkFile, item.installedPackage?.let { listOf(it) } ?: item.app.packageNames, item.isInstalled)
+            onProgress(UpdateStatus.Installing("Installing verified APK…"))
             when (val installResult = adbRepository.install(listOf(Uri.fromFile(apkFile)))) {
                 is AdbInstaller.InstallResult.Success -> {
                     onProgress(UpdateStatus.Success("Installed ${item.app.name}"))
@@ -302,6 +300,8 @@ class StoreRepository(
         } catch (e: Exception) {
             onProgress(UpdateStatus.Error(e.message ?: "Installation error"))
             false
+        } finally {
+            temporary?.delete()
         }
     }
 

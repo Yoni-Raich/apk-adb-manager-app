@@ -45,7 +45,7 @@ object SystemInstaller {
         val installer = pm.packageInstaller
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
         }
         val sessionId = installer.createSession(params)
         val result = CompletableDeferred<InstallResult>()
@@ -66,7 +66,7 @@ object SystemInstaller {
                 val callback = PendingIntent.getBroadcast(
                     context,
                     sessionId,
-                    Intent(ACTION_STATUS).setPackage(context.packageName),
+                    Intent(context, StatusReceiver::class.java).setAction(ACTION_STATUS),
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
                 )
                 session.commit(callback.intentSender)
@@ -74,6 +74,7 @@ object SystemInstaller {
             withTimeoutOrNull(CONFIRM_TIMEOUT_MS) { result.await() }
                 ?: InstallResult.Failure("Install wasn't confirmed")
         } catch (e: Exception) {
+            runCatching { installer.abandonSession(sessionId) }
             Log.e(TAG, "System install failed", e)
             InstallResult.Failure(e.message ?: "Install failed")
         } finally {

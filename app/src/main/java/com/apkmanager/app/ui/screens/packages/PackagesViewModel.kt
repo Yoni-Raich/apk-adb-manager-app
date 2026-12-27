@@ -41,7 +41,8 @@ class PackagesViewModel(
 
     fun refresh() {
         viewModelScope.launch {
-            packageRepository.refresh(_showSystemApps.value)
+            packageRepository.refresh(includeSystemApps = true)
+            packageRepository.search(_searchQuery.value)
         }
     }
 
@@ -51,8 +52,8 @@ class PackagesViewModel(
     }
 
     fun toggleSystemApps() {
+        clearSelection()
         _showSystemApps.value = !_showSystemApps.value
-        refresh()
     }
 
     fun selectPackage(pkg: PackageInfo) {
@@ -64,22 +65,20 @@ class PackagesViewModel(
     }
 
     fun uninstallPackage(context: android.content.Context, packageName: String) {
+        if (_selectedPackage.value?.packageName != packageName || _selectedPackage.value?.isSystemApp != false) return
+        _selectedPackage.value = null
         viewModelScope.launch {
-            if (!adbRepository.verifyOrReconnect()) {
-                runCatching {
-                    context.startActivity(
-                        android.content.Intent(android.content.Intent.ACTION_DELETE, android.net.Uri.parse("package:$packageName"))
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    )
+            when (val result = adbRepository.uninstallPackage(packageName)) {
+                is AdbInstaller.InstallResult.Success -> _uninstallResult.value = "Uninstalled $packageName"
+                is AdbInstaller.InstallResult.Failure -> {
+                    if (result.error == AdbRepository.ADB_REQUIRED_MESSAGE) {
+                        runCatching {
+                            context.startActivity(android.content.Intent(android.content.Intent.ACTION_DELETE,
+                                android.net.Uri.parse("package:$packageName")))
+                        }.onFailure { _uninstallResult.value = "Cannot open Android's uninstaller" }
+                    } else _uninstallResult.value = result.error
                 }
-                _selectedPackage.value = null
-                return@launch
             }
-            _uninstallResult.value = when (val result = adbRepository.uninstallPackage(packageName)) {
-                is AdbInstaller.InstallResult.Success -> "Uninstalled $packageName"
-                is AdbInstaller.InstallResult.Failure -> result.error
-            }
-            _selectedPackage.value = null
             refresh()
         }
     }
